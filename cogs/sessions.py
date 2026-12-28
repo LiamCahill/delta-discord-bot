@@ -30,7 +30,7 @@ def _fmt_dt(dt_str: str) -> str:
 
 def _countdown(dt_str: str) -> str:
     try:
-        dt = datetime.fromisoformat(dt_str).replace(tzinfo=timezone.utc)
+        dt = datetime.fromisoformat(dt_str)
         now = datetime.now(timezone.utc)
         delta = dt - now
         if delta.total_seconds() <= 0:

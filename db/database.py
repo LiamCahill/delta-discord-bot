@@ -139,7 +139,7 @@ async def get_current_inspiration(player_id: int) -> bool:
 async def count_upcoming_sessions() -> int:
     async with get_db() as db:
         row = await (await db.execute(
-            "SELECT COUNT(*) as cnt FROM session WHERE scheduled_at > datetime('now')"
+            "SELECT COUNT(*) as cnt FROM session WHERE datetime(scheduled_at) > datetime('now')"
         )).fetchone()
         return row["cnt"]
 
@@ -206,8 +206,8 @@ async def list_upcoming_sessions() -> list[dict]:
         rows = await (await db.execute(
             """
             SELECT * FROM session
-            WHERE scheduled_at > datetime('now')
-            ORDER BY scheduled_at ASC
+            WHERE datetime(scheduled_at) > datetime('now')
+            ORDER BY datetime(scheduled_at) ASC
             LIMIT 5
             """
         )).fetchall()
@@ -219,8 +219,8 @@ async def get_next_session() -> dict | None:
         row = await (await db.execute(
             """
             SELECT * FROM session
-            WHERE scheduled_at > datetime('now')
-            ORDER BY scheduled_at ASC
+            WHERE datetime(scheduled_at) > datetime('now')
+            ORDER BY datetime(scheduled_at) ASC
             LIMIT 1
             """
         )).fetchone()
