@@ -225,3 +225,178 @@ async def get_next_session() -> dict | None:
             """
         )).fetchone()
         return dict(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# Game night helpers
+# ---------------------------------------------------------------------------
+
+async def _write(sql: str, params: tuple = ()) -> int:
+    """Run one write statement and return the number of rows it changed."""
+    async with get_db() as db:
+        cursor = await db.execute(sql, params)
+        await db.commit()
+        return cursor.rowcount
+
+
+async def get_setting(key: str) -> str | None:
+    async with get_db() as db:
+        row = await (await db.execute(
+            "SELECT value FROM setting WHERE key = ?", (key,)
+        )).fetchone()
+        return row["value"] if row else None
+
+
+async def set_setting(key: str, value: str) -> None:
+    await _write(
+        """
+        INSERT INTO setting (key, value) VALUES (?, ?)
+        ON CONFLICT (key) DO UPDATE SET value = excluded.value
+        """,
+        (key, value),
+    )
+
+
+async def add_roster_member(discord_user_id: str) -> bool:
+    return await _write(
+        "INSERT OR IGNORE INTO roster_member (discord_user_id) VALUES (?)", (discord_user_id,)
+    ) > 0
+
+
+async def remove_roster_member(discord_user_id: str) -> bool:
+    return await _write(
+        "DELETE FROM roster_member WHERE discord_user_id = ?", (discord_user_id,)
+    ) > 0
+
+
+async def get_roster() -> list[str]:
+    async with get_db() as db:
+        rows = await (await db.execute(
+            "SELECT discord_user_id FROM roster_member ORDER BY rowid"
+        )).fetchall()
+        return [r["discord_user_id"] for r in rows]
+
+
+async def set_game(name: str, weight: int) -> None:
+    await _write(
+        """
+        INSERT INTO game (name, weight) VALUES (?, ?)
+        ON CONFLICT (name) DO UPDATE SET weight = excluded.weight
+        """,
+        (name, weight),
+    )
+
+
+async def remove_game(name: str) -> bool:
+    return await _write("DELETE FROM game WHERE name = ?", (name,)) > 0
+
+
+async def list_games() -> list[dict]:
+    async with get_db() as db:
+        rows = await (await db.execute(
+            "SELECT name, weight FROM game ORDER BY weight DESC, name"
+        )).fetchall()
+        return [dict(r) for r in rows]
+
+
+async def claim_post(game_date: str, kind: str) -> bool:
+    """Reserve a scheduled post. False means it was already claimed."""
+    return await _write(
+        "INSERT OR IGNORE INTO game_night_post (game_date, kind) VALUES (?, ?)", (game_date, kind)
+    ) > 0
+
+
+async def release_post(game_date: str, kind: str) -> None:
+    await _write(
+        "DELETE FROM game_night_post WHERE game_date = ? AND kind = ?", (game_date, kind)
+    )
+
+
+async def set_rsvp(game_date: str, discord_user_id: str, answer: str) -> None:
+    await _write(
+        """
+        INSERT INTO rsvp (game_date, discord_user_id, answer) VALUES (?, ?, ?)
+        ON CONFLICT (game_date, discord_user_id) DO UPDATE SET answer = excluded.answer
+        """,
+        (game_date, discord_user_id, answer),
+    )
+
+
+async def get_rsvps(game_date: str) -> dict[str, str]:
+    async with get_db() as db:
+        rows = await (await db.execute(
+            "SELECT discord_user_id, answer FROM rsvp WHERE game_date = ? ORDER BY rowid",
+            (game_date,),
+        )).fetchall()
+        return {r["discord_user_id"]: r["answer"] for r in rows}
+
+
+async def get_game_night(game_date: str) -> dict:
+    """This week's details; empty if nothing has been recorded yet."""
+    async with get_db() as db:
+        row = await (await db.execute(
+            "SELECT * FROM game_night WHERE game_date = ?", (game_date,)
+        )).fetchone()
+        return dict(row) if row else {}
+
+
+async def update_game_night(game_date: str, **fields) -> None:
+    columns = ", ".join(fields)
+    updates = ", ".join(f"{k} = excluded.{k}" for k in fields)
+    await _write(
+        f"""
+        INSERT INTO game_night (game_date, {columns}) VALUES (?{", ?" * len(fields)})
+        ON CONFLICT (game_date) DO UPDATE SET {updates}
+        """,
+        (game_date, *fields.values()),
+    )
+
+
+async def add_time_request(game_date: str, start_time: str, requested_by: str) -> dict:
+    """Record a request. The requester counts as the first yes vote."""
+    async with get_db() as db:
+        cursor = await db.execute(
+            "INSERT INTO time_request (game_date, start_time, requested_by) VALUES (?, ?, ?)",
+            (game_date, start_time, requested_by),
+        )
+        await db.execute(
+            "INSERT INTO time_vote (request_id, discord_user_id, vote) VALUES (?, ?, 'yes')",
+            (cursor.lastrowid, requested_by),
+        )
+        await db.commit()
+        request_id = cursor.lastrowid
+    return await get_time_request(request_id)
+
+
+async def get_time_request(request_id: int) -> dict | None:
+    async with get_db() as db:
+        row = await (await db.execute(
+            "SELECT * FROM time_request WHERE id = ?", (request_id,)
+        )).fetchone()
+        return dict(row) if row else None
+
+
+async def accept_time_request(request_id: int) -> bool:
+    """False if it was already accepted, so two quick votes can't apply it twice."""
+    return await _write(
+        "UPDATE time_request SET accepted = 1 WHERE id = ? AND accepted = 0", (request_id,)
+    ) > 0
+
+
+async def set_time_vote(request_id: int, discord_user_id: str, vote: str) -> None:
+    await _write(
+        """
+        INSERT INTO time_vote (request_id, discord_user_id, vote) VALUES (?, ?, ?)
+        ON CONFLICT (request_id, discord_user_id) DO UPDATE SET vote = excluded.vote
+        """,
+        (request_id, discord_user_id, vote),
+    )
+
+
+async def get_time_votes(request_id: int) -> dict[str, str]:
+    async with get_db() as db:
+        rows = await (await db.execute(
+            "SELECT discord_user_id, vote FROM time_vote WHERE request_id = ? ORDER BY rowid",
+            (request_id,),
+        )).fetchall()
+        return {r["discord_user_id"]: r["vote"] for r in rows}

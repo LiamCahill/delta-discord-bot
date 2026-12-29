@@ -29,3 +29,59 @@ CREATE TABLE IF NOT EXISTS session (
     created_at     DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at     DATETIME
 );
+
+-- ---------------------------------------------------------------------------
+-- Game night
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS setting (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS roster_member (
+    discord_user_id TEXT PRIMARY KEY
+);
+
+CREATE TABLE IF NOT EXISTS game (
+    name   TEXT PRIMARY KEY COLLATE NOCASE,
+    weight INTEGER NOT NULL CHECK (weight >= 0)
+);
+
+-- One row per scheduled post that has gone out, so a restart never double-posts.
+CREATE TABLE IF NOT EXISTS game_night_post (
+    game_date TEXT NOT NULL,
+    kind      TEXT NOT NULL CHECK (kind IN ('checkin', 'pick', 'reminder')),
+    PRIMARY KEY (game_date, kind)
+);
+
+CREATE TABLE IF NOT EXISTS rsvp (
+    game_date       TEXT NOT NULL,
+    discord_user_id TEXT NOT NULL,
+    answer          TEXT NOT NULL CHECK (answer IN ('in', 'out')),
+    PRIMARY KEY (game_date, discord_user_id)
+);
+
+-- What's particular to one week. NULL start_time means the default.
+CREATE TABLE IF NOT EXISTS game_night (
+    game_date          TEXT PRIMARY KEY,
+    start_time         TEXT,
+    game_name          TEXT,
+    checkin_message_id TEXT,
+    checkin_url        TEXT
+);
+
+CREATE TABLE IF NOT EXISTS time_request (
+    id           INTEGER PRIMARY KEY,
+    game_date    TEXT NOT NULL,
+    start_time   TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    accepted     INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS time_vote (
+    request_id      INTEGER NOT NULL REFERENCES time_request(id),
+    discord_user_id TEXT NOT NULL,
+    vote            TEXT NOT NULL CHECK (vote IN ('yes', 'no')),
+    PRIMARY KEY (request_id, discord_user_id)
+);

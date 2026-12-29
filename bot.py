@@ -30,15 +30,11 @@ class Bot(discord.Client):
         await database.apply_schema()
 
         guild = discord.Object(id=GUILD_ID)
-        from cogs.inspiration import setup as setup_inspiration
-        from cogs.dice import setup as setup_dice
-        from cogs.sessions import setup as setup_sessions
-        from cogs.export import setup as setup_export
+        from cogs.gamenight import setup as setup_gamenight
 
-        await setup_inspiration(self)
-        await setup_dice(self)
-        await setup_sessions(self)
-        await setup_export(self)
+        # The D&D cogs (inspiration, dice, sessions, export) are retired. Their code and
+        # data are still here; import a cog's setup() and await it to bring it back.
+        await setup_gamenight(self)
 
         @self.tree.error
         async def on_tree_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
