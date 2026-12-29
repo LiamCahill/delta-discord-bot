@@ -33,9 +33,22 @@ def test_checkin_stays_at_915_eastern_across_dst(utc):
     assert _is_due(utc.astimezone(eastern(1, 0, 0).tzinfo), CHECKIN_AT)
 
 
-@pytest.mark.parametrize("day, expected", [(4, 4), (5, 11), (10, 11)])
-def test_next_game_date(day, expected):
-    assert _next_game_date(eastern(day, 0, 0).date()) == eastern(expected, 0, 0).date()
+@pytest.mark.parametrize("moment, expected", [
+    (eastern(4, 0, 0), 4), (eastern(4, 20, 29), 4),
+    (eastern(4, 20, 30), 11), (eastern(4, 23, 59), 11),   # tonight's has started
+    (eastern(5, 0, 0), 11), (eastern(10, 23, 59), 11),
+])
+async def test_next_game_date(db, moment, expected):
+    assert await _next_game_date(moment) == eastern(expected, 0, 0).date()
+
+
+@pytest.mark.parametrize("start, moment, expected", [
+    ("21:15", eastern(4, 21, 14), 4), ("21:15", eastern(4, 21, 15), 11),
+    ("19:00", eastern(4, 19, 0), 11),
+])
+async def test_next_game_date_follows_a_changed_start(db, start, moment, expected):
+    await db.update_game_night("2027-01-04", start_time=start)
+    assert await _next_game_date(moment) == eastern(expected, 0, 0).date()
 
 
 async def test_full_monday_posts_each_message_once(client, channel, db):

@@ -2,7 +2,7 @@
 import sqlite3
 
 import bot as bot_module
-from cogs.gamenight import RsvpButton, TimeRequestButton, TimeVoteButton
+from cogs.gamenight import PINGS, RsvpButton, TimeRequestButton, TimeVoteButton
 
 # The tables as they exist on the Pi from the D&D version.
 OLD_SCHEMA = """
@@ -38,6 +38,8 @@ async def test_startup_on_an_existing_database(db_path, monkeypatch):
         }
         assert set(buttons) == {RsvpButton, TimeRequestButton, TimeVoteButton}, "buttons would ignore clicks"
         assert bot.game_night_scheduler.is_running()
+        assert bot.allowed_mentions.to_dict() == {"parse": []}, "replies would ping by default"
+        assert bot.allowed_mentions.merge(PINGS).to_dict()["parse"] == ["users"], "check-ins wouldn't ping"
         players = await bot_module.database.get_all_players()
         assert [p["character_name"] for p in players] == ["Old Hero"]
     finally:

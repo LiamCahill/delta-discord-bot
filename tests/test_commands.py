@@ -87,3 +87,24 @@ async def test_manual_pick_and_the_schedule(client, channel, db, interaction, se
     await run(GameNight(client), "pick", interaction)
     await run_due_posts(client, eastern(4, 12, 0))
     assert len(channel.sent) == 1 + scheduled_posts
+
+
+async def test_after_the_start_commands_mean_next_week(client, channel, db, interaction, set_now):
+    set_now(eastern(4, 23, 41))
+    group = GameNight(client)
+    await run(group, "status", interaction)
+    assert interaction.response.send_message.call_args.kwargs["embed"].fields[-1].name == "Next game night: January 11"
+    await run(group, "checkin", interaction)
+    assert "Monday, January 11" in channel.sent[-1].embed.description
+    await run(group, "start-time", interaction, "9pm")
+    assert "January 11" in interaction.followup.send.call_args.args[0]
+    assert (await db.get_game_night("2027-01-11"))["start_time"] == "21:00"
+    assert "start_time" not in await db.get_game_night("2027-01-04")
+
+
+@pytest.mark.parametrize("hour, minute, expected", [(20, 45, 4), (23, 29, 4), (23, 30, 11)])
+async def test_pick_can_reroll_during_game_night(client, channel, db, interaction, set_now, hour, minute, expected):
+    await db.set_game("Rust", 1)
+    set_now(eastern(4, hour, minute))
+    await run(GameNight(client), "pick", interaction)
+    assert f"January {expected}**" in channel.sent[-1].embed.description

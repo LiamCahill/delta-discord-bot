@@ -138,6 +138,28 @@ async def test_someone_on_their_own_needs_no_vote(client, channel, db, set_now):
     assert await start_time(db) == "21:15"
 
 
+async def test_people_who_are_out_cannot_block_a_request(monday, channel, db):
+    for user in ("22", "33", "44"):
+        await db.set_rsvp("2027-01-04", user, "out")
+    await request(monday, "9:15")  # 11 is the only one coming
+    assert await start_time(db) == "21:15"
+
+
+async def test_someone_who_is_out_still_needs_agreement(monday, channel, db):
+    for user in ("11", "22", "33"):
+        await db.set_rsvp("2027-01-04", user, "out")
+    await request(monday, "9:15")  # 44 might come, so they get a say
+    assert await start_time(db) is None
+    await click(channel.sent[-1].view.children[0], make_interaction(44, monday))
+    assert await start_time(db) == "21:15"
+
+
+async def test_failed_request_tells_the_person(client):
+    interaction = make_interaction(11, client)
+    await TimeRequestModal(MONDAY).on_error(interaction, RuntimeError("no access"))
+    assert "went wrong" in interaction.followup.send.call_args.args[0]
+
+
 async def test_admin_command_skips_the_vote(monday, db):
     group = GameNight(monday)
     await group.get_command("start-time").callback(group, make_interaction(11, monday), "9pm")

@@ -23,6 +23,8 @@ START_AT = time(20, 30)  # default; can be changed for a single week from Discor
 REMIND_BEFORE = timedelta(minutes=15)
 # If the bot was down at the scheduled minute, still post up to this much later.
 LATE_GRACE = timedelta(minutes=30)
+# How long after the start `/gamenight pick` still re-rolls tonight's game.
+REROLL_FOR = timedelta(hours=3)
 
 CHANNEL_KEY = "game_night_channel_id"
 PINGS = discord.AllowedMentions(everyone=False, roles=False, users=True)
@@ -32,9 +34,12 @@ def _now() -> datetime:
     return datetime.now(TIMEZONE)
 
 
-def _next_game_date(today: date) -> date:
-    """Today if it's game day, otherwise the next one."""
-    return today + timedelta(days=(GAME_WEEKDAY - today.weekday()) % 7)
+async def _next_game_date(now: datetime, grace: timedelta = timedelta(0)) -> date:
+    """The next game night. Tonight's counts until it starts, plus any grace."""
+    game_date = now.date() + timedelta(days=(GAME_WEEKDAY - now.weekday()) % 7)
+    if now >= await _start_at(game_date) + grace:
+        game_date += timedelta(days=7)
+    return game_date
 
 
 def _is_due(now: datetime, at: time) -> bool:
@@ -257,16 +262,18 @@ async def _participants(game_date: date) -> set[str]:
     return {*await database.get_roster(), *await database.get_rsvps(game_date.isoformat())}
 
 
-async def _votes_needed(game_date: date) -> int:
-    """More than half of those who are in, and at least two people when there are two."""
-    going, _out, _waiting = await _attendance(game_date)
-    return min(max(2, len(going) // 2 + 1), len(await _participants(game_date)))
+async def _votes_needed(request: dict) -> int:
+    """More than half of those who are in, and at least two people when two might come."""
+    going, _out, waiting = await _attendance(date.fromisoformat(request["game_date"]))
+    # People who are out aren't asked, so a request must be able to pass without them.
+    might_come = {*going, *waiting, request["requested_by"]}
+    return min(max(2, len(going) // 2 + 1), len(might_come))
 
 
 async def _has_passed(request: dict) -> bool:
     votes = list((await database.get_time_votes(request["id"])).values())
     yes, no = votes.count("yes"), votes.count("no")
-    return yes >= await _votes_needed(date.fromisoformat(request["game_date"])) and yes > no
+    return yes >= await _votes_needed(request) and yes > no
 
 
 def _requested_start(request: dict) -> datetime:
@@ -332,7 +339,7 @@ async def _request_embed(request: dict) -> discord.Embed:
         ),
         colour=discord.Colour.green() if accepted else discord.Colour.orange(),
     )
-    progress = len(yes) if accepted else f"{len(yes)} of {await _votes_needed(game_date)} needed"
+    progress = len(yes) if accepted else f"{len(yes)} of {await _votes_needed(request)} needed"
     embed.add_field(name=f"👍 Works ({progress})", value=_mentions(yes) or "—", inline=False)
     embed.add_field(name=f"👎 Doesn't work ({len(no)})", value=_mentions(no) or "—", inline=False)
     return embed
@@ -376,6 +383,13 @@ class TimeRequestModal(discord.ui.Modal, title="Request a new start time"):
             allowed_mentions=PINGS,
         )
         await interaction.followup.send("✅ Request posted for the group to vote on.", ephemeral=True)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        # Without a reply, the person is left looking at "thinking..." until Discord gives up.
+        log.error("Start-time request failed: %s", error, exc_info=error)
+        await interaction.followup.send(
+            "Something went wrong. Check that I can still post in the game night channel.", ephemeral=True
+        )
 
 
 class TimeVoteButton(
@@ -505,7 +519,7 @@ class GameNight(app_commands.Group):
     async def status(self, interaction: discord.Interaction):
         channel_id = await database.get_setting(CHANNEL_KEY)
         roster = await database.get_roster()
-        next_date = _next_game_date(_now().date())
+        next_date = await _next_game_date(_now())
         start = await _start_at(next_date)
         embed = discord.Embed(title="🎮 Game night setup", colour=discord.Colour.blurple())
         embed.add_field(
@@ -539,13 +553,13 @@ class GameNight(app_commands.Group):
 
     @app_commands.command(name="pick", description="Pick a game now, or re-roll")
     async def pick(self, interaction: discord.Interaction):
-        await self._post_now(interaction, "pick", post_pick)
+        await self._post_now(interaction, "pick", post_pick, grace=REROLL_FOR)
 
     @app_commands.command(name="start-time", description="Change the start time for the next game night, no vote needed")
     @app_commands.describe(time="Eastern time, e.g. 9:15pm")
     async def start_time(self, interaction: discord.Interaction, time: str):
         await interaction.response.defer(ephemeral=True)
-        game_date = _next_game_date(_now().date())
+        game_date = await _next_game_date(_now())
         start, problem = await _read_start(time, game_date)
         channel = await _get_channel(self.bot)
         if channel is None:
@@ -554,17 +568,21 @@ class GameNight(app_commands.Group):
             await interaction.followup.send(problem, ephemeral=True)
             return
         await change_start(channel, game_date, start)
-        await interaction.followup.send("✅ Start time changed.", ephemeral=True)
+        await interaction.followup.send(
+            f"✅ Start time changed for {game_date:%A, %B} {game_date.day}.", ephemeral=True
+        )
 
-    async def _post_now(self, interaction: discord.Interaction, kind: str, post) -> None:
+    async def _post_now(
+        self, interaction: discord.Interaction, kind: str, post, grace: timedelta = timedelta(0)
+    ) -> None:
         await interaction.response.defer(ephemeral=True)
         try:
             channel = await _get_channel(self.bot)
             if channel is None:
                 await interaction.followup.send("Set a channel first with `/gamenight channel`.", ephemeral=True)
                 return
-            today = _now().date()
-            game_date = _next_game_date(today)
+            now = _now()
+            game_date = await _next_game_date(now, grace)
             await post(channel, game_date)
         except (discord.Forbidden, discord.NotFound):
             await interaction.followup.send(
@@ -573,7 +591,7 @@ class GameNight(app_commands.Group):
             )
             return
         # On game day a manual post replaces the scheduled one; on other days it doesn't.
-        if game_date == today:
+        if game_date == now.date():
             await database.claim_post(game_date.isoformat(), kind)
         await interaction.followup.send(f"✅ Posted in {channel.mention}.", ephemeral=True)
 

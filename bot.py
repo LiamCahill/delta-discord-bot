@@ -22,7 +22,8 @@ log = logging.getLogger("bot")
 class Bot(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
-        super().__init__(intents=intents)
+        # Ping nobody unless a message asks to, so a game named "@everyone" stays plain text.
+        super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self.tree = app_commands.CommandTree(self)
 
     async def setup_hook(self):
