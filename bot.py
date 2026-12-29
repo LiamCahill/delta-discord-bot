@@ -57,4 +57,4 @@ class Bot(discord.Client):
 bot = Bot()
 
 if __name__ == "__main__":
-    bot.run(TOKEN)
+    bot.run(TOKEN, log_handler=None)  # basicConfig above already handles the logs
