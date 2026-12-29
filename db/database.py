@@ -24,8 +24,30 @@ async def get_db():
 async def apply_schema() -> None:
     sql = _SCHEMA.read_text()
     async with get_db() as db:
+        await _allow_nudges(db)
         await db.executescript(sql)
         await db.commit()
+
+
+async def _allow_nudges(db) -> None:
+    """Databases from before the nudge reject that kind of post. SQLite can't edit a CHECK, so rebuild."""
+    row = await (await db.execute("SELECT sql FROM sqlite_master WHERE name = 'game_night_post'")).fetchone()
+    if row is None or "'nudge'" in row["sql"]:
+        return
+    await db.executescript(
+        """
+        BEGIN;
+        CREATE TABLE game_night_post_new (
+            game_date TEXT NOT NULL,
+            kind      TEXT NOT NULL CHECK (kind IN ('checkin', 'nudge', 'pick', 'reminder')),
+            PRIMARY KEY (game_date, kind)
+        );
+        INSERT INTO game_night_post_new SELECT game_date, kind FROM game_night_post;
+        DROP TABLE game_night_post;
+        ALTER TABLE game_night_post_new RENAME TO game_night_post;
+        COMMIT;
+        """
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -350,6 +372,38 @@ async def update_game_night(game_date: str, **fields) -> None:
         """,
         (game_date, *fields.values()),
     )
+
+
+async def skip_night(game_date: str) -> bool:
+    return await _write("INSERT OR IGNORE INTO skipped_night (game_date) VALUES (?)", (game_date,)) > 0
+
+
+async def unskip_night(game_date: str) -> bool:
+    return await _write("DELETE FROM skipped_night WHERE game_date = ?", (game_date,)) > 0
+
+
+async def get_skipped() -> list[str]:
+    async with get_db() as db:
+        rows = await (await db.execute("SELECT game_date FROM skipped_night ORDER BY game_date")).fetchall()
+        return [r["game_date"] for r in rows]
+
+
+async def list_past_nights(before: str, limit: int = 10) -> list[dict]:
+    """Newest first. Leaves out skipped weeks and weeks where nothing happened."""
+    async with get_db() as db:
+        rows = await (await db.execute(
+            """
+            SELECT game_date, game_name FROM game_night AS night
+            WHERE game_date < ?
+              AND game_date NOT IN (SELECT game_date FROM skipped_night)
+              AND (game_name IS NOT NULL OR EXISTS (
+                  SELECT 1 FROM rsvp WHERE rsvp.game_date = night.game_date AND answer = 'in'
+              ))
+            ORDER BY game_date DESC LIMIT ?
+            """,
+            (before, limit),
+        )).fetchall()
+        return [dict(r) for r in rows]
 
 
 async def add_time_request(game_date: str, start_time: str, requested_by: str) -> dict:

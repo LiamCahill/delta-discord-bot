@@ -1,4 +1,4 @@
-"""Weekly game night: Monday check-in, weighted game pick, start-time requests and a reminder."""
+"""Weekly game night: Monday check-in, nudge, weighted game pick, start-time requests and a reminder."""
 import logging
 import random
 import re
@@ -18,6 +18,7 @@ log = logging.getLogger("bot.gamenight")
 TIMEZONE = ZoneInfo("America/New_York")
 GAME_WEEKDAY = 0  # Monday
 CHECKIN_AT = time(9, 15)
+NUDGE_AT = time(11, 30)  # only pings people who haven't answered
 PICK_AT = time(12, 0)
 START_AT = time(20, 30)  # default; can be changed for a single week from Discord
 REMIND_BEFORE = timedelta(minutes=15)
@@ -34,12 +35,38 @@ def _now() -> datetime:
     return datetime.now(TIMEZONE)
 
 
-async def _next_game_date(now: datetime, grace: timedelta = timedelta(0)) -> date:
-    """The next game night. Tonight's counts until it starts, plus any grace."""
+async def _next_slot(now: datetime, grace: timedelta = timedelta(0)) -> date:
+    """The next game day, skipped or not. Today counts until the start, plus any grace."""
     game_date = now.date() + timedelta(days=(GAME_WEEKDAY - now.weekday()) % 7)
     if now >= await _start_at(game_date) + grace:
         game_date += timedelta(days=7)
     return game_date
+
+
+async def _next_game_date(now: datetime, grace: timedelta = timedelta(0)) -> date:
+    """The next game night that hasn't been skipped."""
+    game_date = await _next_slot(now, grace)
+    skipped = await database.get_skipped()
+    while game_date.isoformat() in skipped:
+        game_date += timedelta(days=7)
+    return game_date
+
+
+async def _is_skipped(game_date: date) -> bool:
+    return game_date.isoformat() in await database.get_skipped()
+
+
+async def _closed_reason(game_date: date) -> str | None:
+    """Why people can't answer or change this game night any more, if they can't."""
+    if game_date < _now().date():
+        return "That game night is over."
+    if await _is_skipped(game_date):
+        return "That game night was called off."
+    return None
+
+
+def _day(game_date: date) -> str:
+    return f"{game_date:%A, %B} {game_date.day}"
 
 
 def _is_due(now: datetime, at: time) -> bool:
@@ -135,8 +162,8 @@ class RsvpButton(
         return cls(date.fromisoformat(match["date"]), match["answer"])
 
     async def callback(self, interaction: discord.Interaction):
-        if self.game_date < _now().date():
-            await interaction.response.send_message("That game night is over.", ephemeral=True)
+        if closed := await _closed_reason(self.game_date):
+            await interaction.response.send_message(closed, ephemeral=True)
             return
         await database.set_rsvp(self.game_date.isoformat(), str(interaction.user.id), self.answer)
         await interaction.response.edit_message(embed=await _checkin_embed(self.game_date))
@@ -162,8 +189,8 @@ class TimeRequestButton(
         return cls(date.fromisoformat(match["date"]))
 
     async def callback(self, interaction: discord.Interaction):
-        if self.game_date < _now().date():
-            await interaction.response.send_message("That game night is over.", ephemeral=True)
+        if closed := await _closed_reason(self.game_date):
+            await interaction.response.send_message(closed, ephemeral=True)
         elif str(interaction.user.id) not in await _participants(self.game_date):
             await interaction.response.send_message(NOT_TAKING_PART, ephemeral=True)
         else:
@@ -171,11 +198,17 @@ class TimeRequestButton(
 
 
 async def _checkin_embed(game_date: date) -> discord.Embed:
+    if await _is_skipped(game_date):
+        return discord.Embed(
+            title="🚫 Game night called off",
+            description=f"There's no game night on **{_day(game_date)}**.",
+            colour=discord.Colour.light_grey(),
+        )
     going, out, waiting = await _attendance(game_date)
     embed = discord.Embed(
         title="🎮 Game night check-in",
         description=(
-            f"Are you available for game night on **{game_date:%A, %B} {game_date.day}**?\n"
+            f"Are you available for game night on **{_day(game_date)}**?\n"
             f"Start time: **{_shown(await _start_at(game_date))}**"
         ),
         colour=discord.Colour.blurple(),
@@ -204,6 +237,33 @@ async def post_checkin(channel: discord.abc.Messageable, game_date: date) -> Non
     )
 
 
+async def _refresh_checkin(channel, game_date: date) -> None:
+    """Redraw the check-in after something changed outside its own buttons."""
+    message_id = (await database.get_game_night(game_date.isoformat())).get("checkin_message_id")
+    if message_id:
+        try:
+            await channel.get_partial_message(int(message_id)).edit(embed=await _checkin_embed(game_date))
+        except discord.HTTPException:
+            log.warning("Couldn't update the check-in message; it may have been deleted")
+
+
+async def post_nudge(channel: discord.abc.Messageable, game_date: date) -> None:
+    """Ask the people who haven't answered yet, and nobody else."""
+    _going, _out, waiting = await _attendance(game_date)
+    url = (await database.get_game_night(game_date.isoformat())).get("checkin_url")
+    if not waiting or not url:
+        log.info("No nudge for %s: %s", game_date, "no check-in to answer" if waiting else "everyone answered")
+        return
+    await channel.send(
+        content=f"Are you in for game night tonight? {_mentions(waiting)}",
+        embed=discord.Embed(
+            description=f"👋 We haven't heard from you yet. [Answer on the check-in]({url})",
+            colour=discord.Colour.blurple(),
+        ),
+        allowed_mentions=PINGS,
+    )
+
+
 async def post_pick(channel: discord.abc.Messageable, game_date: date) -> None:
     game = pick_game(await database.list_games())
     if game is None:
@@ -217,7 +277,7 @@ async def post_pick(channel: discord.abc.Messageable, game_date: date) -> None:
     embed = discord.Embed(
         title=f"🎲 We're playing {game['name']}!",
         description=(
-            f"**{game_date:%A, %B} {game_date.day}** at **{_shown(await _start_at(game_date))}**"
+            f"**{_day(game_date)}** at **{_shown(await _start_at(game_date))}**"
             + await _update_link(game_date)
         ),
         colour=discord.Colour.gold(),
@@ -284,6 +344,8 @@ def _requested_start(request: dict) -> datetime:
 
 async def _read_start(text: str, game_date: date) -> tuple[time | None, str | None]:
     """(time, None) if usable, otherwise (None, what's wrong)."""
+    if closed := await _closed_reason(game_date):
+        return None, closed
     parsed = parse_time(text)
     if parsed is None:
         return None, f"I couldn't read `{text}` as a time. Try `9:15pm`."
@@ -301,19 +363,14 @@ async def change_start(channel, game_date: date, start: time) -> None:
     await database.update_game_night(game_date.isoformat(), start_time=start.isoformat("minutes"))
     await database.release_post(game_date.isoformat(), "reminder")
 
-    message_id = (await database.get_game_night(game_date.isoformat())).get("checkin_message_id")
-    if message_id:
-        try:
-            await channel.get_partial_message(int(message_id)).edit(embed=await _checkin_embed(game_date))
-        except discord.HTTPException:
-            log.warning("Couldn't update the check-in message; it may have been deleted")
+    await _refresh_checkin(channel, game_date)
 
     going, _out, waiting = await _attendance(game_date)
     new = await _start_at(game_date)
     embed = discord.Embed(
         title="⏰ New start time",
         description=(
-            f"**{game_date:%A, %B} {game_date.day}** now starts at **{_shown(new)}** (was {_shown(old)})."
+            f"**{_day(game_date)}** now starts at **{_shown(new)}** (was {_shown(old)})."
             + await _update_link(game_date)
         ),
         colour=discord.Colour.green(),
@@ -335,7 +392,7 @@ async def _request_embed(request: dict) -> discord.Embed:
         title="⏰ New start time accepted" if accepted else "⏰ New start time requested",
         description=(
             f"<@{request['requested_by']}> would like to start at **{_shown(_requested_start(request))}** "
-            f"on {game_date:%A, %B} {game_date.day}."
+            f"on {_day(game_date)}."
         ),
         colour=discord.Colour.green() if accepted else discord.Colour.orange(),
     )
@@ -419,6 +476,9 @@ class TimeVoteButton(
             await interaction.response.send_message("This vote is closed.", ephemeral=True)
             return
         game_date = date.fromisoformat(request["game_date"])
+        if closed := await _closed_reason(game_date):
+            await interaction.response.send_message(closed, ephemeral=True)
+            return
         if str(interaction.user.id) not in await _participants(game_date):
             await interaction.response.send_message(NOT_TAKING_PART, ephemeral=True)
             return
@@ -433,6 +493,56 @@ class TimeVoteButton(
         await change_start(channel, game_date, time.fromisoformat(request["start_time"]))
 
 
+# ── Skipping a week ───────────────────────────────────────────────────────────
+
+async def announce_skip(channel, game_date: date, skipped: bool) -> None:
+    """Pings only if the check-in already went out, since otherwise nobody has made plans."""
+    await _refresh_checkin(channel, game_date)
+    going, _out, waiting = await _attendance(game_date)
+    checked_in = (await database.get_game_night(game_date.isoformat())).get("checkin_url")
+    news = f"🚫 No game night on **{_day(game_date)}**." if skipped else f"✅ Game night on **{_day(game_date)}** is back on."
+    await channel.send(
+        content=f"{news} {_mentions(going + waiting) if checked_in else ''}".strip(),
+        allowed_mentions=PINGS,
+    )
+
+
+async def _skippable() -> list[date]:
+    """About three months of upcoming game nights that are still on."""
+    first = await _next_slot(_now())
+    skipped = await database.get_skipped()
+    dates = [first + timedelta(weeks=n) for n in range(13)]
+    return [d for d in dates if d.isoformat() not in skipped]
+
+
+async def _unskippable() -> list[date]:
+    first = await _next_slot(_now())
+    return [d for d in map(date.fromisoformat, await database.get_skipped()) if d >= first]
+
+
+def _find_day(text: str | None, days: list[date]) -> date | None:
+    """The chosen day, or the soonest if none was given. Typed text must match a suggestion."""
+    if text is None:
+        return days[0] if days else None
+    wanted = text.strip().lower()
+    return next((d for d in days if wanted in (d.isoformat(), _day(d).lower())), None)
+
+
+def _day_choices(current: str, days: list[date]) -> list[app_commands.Choice[str]]:
+    return [
+        app_commands.Choice(name=_day(d), value=d.isoformat())
+        for d in days if current.lower() in _day(d).lower()
+    ][:25]
+
+
+async def _skip_autocomplete(_interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    return _day_choices(current, await _skippable())
+
+
+async def _unskip_autocomplete(_interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    return _day_choices(current, await _unskippable())
+
+
 # ── Scheduler ─────────────────────────────────────────────────────────────────
 
 async def _get_channel(bot: discord.Client):
@@ -443,11 +553,12 @@ async def _get_channel(bot: discord.Client):
 
 
 async def run_due_posts(bot: discord.Client, now: datetime) -> None:
-    if now.weekday() != GAME_WEEKDAY:
+    if now.weekday() != GAME_WEEKDAY or await _is_skipped(now.date()):
         return
     start = await _start_at(now.date())
     for kind, due, post in (
         ("checkin", _is_due(now, CHECKIN_AT), post_checkin),
+        ("nudge", _is_due(now, NUDGE_AT) and now < start, post_nudge),
         ("pick", _is_due(now, PICK_AT), post_pick),
         ("reminder", start - REMIND_BEFORE <= now < start, post_reminder),
     ):
@@ -536,10 +647,12 @@ class GameNight(app_commands.Group):
             name="Schedule",
             value=(
                 f"{next_date:%A}s: check-in at {CHECKIN_AT:%-I:%M %p}, "
-                f"game pick at {PICK_AT:%-I:%M %p} (Eastern)"
+                f"nudge at {NUDGE_AT:%-I:%M %p}, game pick at {PICK_AT:%-I:%M %p} (Eastern)"
             ),
             inline=False,
         )
+        if skipped := await _unskippable():
+            embed.add_field(name="Skipped", value="\n".join(map(_day, skipped))[:1024], inline=False)
         embed.add_field(
             name=f"Next game night: {next_date:%B} {next_date.day}",
             value=f"Starts at {_eastern(start)}, reminder at {_eastern(start - REMIND_BEFORE)}",
@@ -569,8 +682,52 @@ class GameNight(app_commands.Group):
             return
         await change_start(channel, game_date, start)
         await interaction.followup.send(
-            f"✅ Start time changed for {game_date:%A, %B} {game_date.day}.", ephemeral=True
+            f"✅ Start time changed for {_day(game_date)}.", ephemeral=True
         )
+
+    @app_commands.command(name="skip", description="Call off a game night, so nobody is pinged that week")
+    @app_commands.describe(day="Leave empty for the next game night")
+    @app_commands.autocomplete(day=_skip_autocomplete)
+    async def skip(self, interaction: discord.Interaction, day: str | None = None):
+        await interaction.response.defer(ephemeral=True)
+        game_date = _find_day(day, await _skippable())
+        if game_date is None:
+            await interaction.followup.send(
+                "That isn't an upcoming game night. Pick a day from the suggestions.", ephemeral=True
+            )
+            return
+        await database.skip_night(game_date.isoformat())
+        await self._finish_skip(interaction, game_date, True, f"✅ Skipped {_day(game_date)}.")
+
+    @app_commands.command(name="unskip", description="Put a skipped game night back on")
+    @app_commands.describe(day="Leave empty for the first skipped one")
+    @app_commands.autocomplete(day=_unskip_autocomplete)
+    async def unskip(self, interaction: discord.Interaction, day: str | None = None):
+        await interaction.response.defer(ephemeral=True)
+        game_date = _find_day(day, await _unskippable())
+        if game_date is None:
+            await interaction.followup.send("There's no skipped game night to put back on then.", ephemeral=True)
+            return
+        await database.unskip_night(game_date.isoformat())
+        reply = f"✅ {_day(game_date)} is back on."
+        now = _now()
+        checked_in = (await database.get_game_night(game_date.isoformat())).get("checkin_url")
+        if game_date == now.date() and now.time() >= CHECKIN_AT and not checked_in and not _is_due(now, CHECKIN_AT):
+            reply += " The check-in time has passed, so run `/gamenight checkin` to post it."
+        await self._finish_skip(interaction, game_date, False, reply)
+
+    async def _finish_skip(
+        self, interaction: discord.Interaction, game_date: date, skipped: bool, reply: str
+    ) -> None:
+        """Tell the channel. The change is already saved, so a failed post isn't a failed command."""
+        try:
+            channel = await _get_channel(self.bot)
+            if channel is not None:
+                await announce_skip(channel, game_date, skipped)
+        except discord.HTTPException:
+            log.exception("Couldn't announce the change to %s", game_date)
+            reply += " I couldn't post about it in the game night channel, though."
+        await interaction.followup.send(reply, ephemeral=True)
 
     async def _post_now(
         self, interaction: discord.Interaction, kind: str, post, grace: timedelta = timedelta(0)
@@ -607,10 +764,10 @@ async def _game_autocomplete(
 
 
 class Game(app_commands.Group):
-    """The game list. Open to everyone; changes are posted publicly."""
+    """The game list and history. Open to everyone; changes are posted publicly."""
 
     def __init__(self):
-        super().__init__(name="game", description="The list of games we pick from")
+        super().__init__(name="game", description="The games we pick from and have played")
 
     @app_commands.command(name="set", description="Add a game, or change its weight")
     @app_commands.describe(
@@ -656,6 +813,23 @@ class Game(app_commands.Group):
             description="\n".join(lines)[:4096],
             colour=discord.Colour.blurple(),
         )
+        await interaction.response.send_message(embed=embed)
+
+    @app_commands.command(name="history", description="Show recent game nights and who was in")
+    async def history(self, interaction: discord.Interaction):
+        nights = await database.list_past_nights((await _next_slot(_now())).isoformat())
+        if not nights:
+            await interaction.response.send_message("No game nights yet. They show up here once they've started.")
+            return
+        embed = discord.Embed(title="📜 Past game nights", colour=discord.Colour.blurple())
+        for night in nights:
+            game_date = date.fromisoformat(night["game_date"])
+            going, _out, _waiting = await _attendance(game_date)
+            embed.add_field(
+                name=f"{game_date:%b} {game_date.day}, {game_date.year} · {night['game_name'] or 'No game picked'}",
+                value=_mentions(going) or "Nobody said they were in",
+                inline=False,
+            )
         await interaction.response.send_message(embed=embed)
 
 

@@ -57,7 +57,11 @@ async def test_full_monday_posts_each_message_once(client, channel, db):
     for hour in range(24):
         for minute in range(60):
             await run_due_posts(client, eastern(4, hour, minute))
-    assert [m.embed.title for m in channel.sent] == ["🎮 Game night check-in", "🎲 We're playing Rust!", "⏰ Rust starts soon"]
+    checkin, nudge, pick, reminder = channel.sent
+    assert checkin.embed.title == "🎮 Game night check-in"
+    assert nudge.content == "Are you in for game night tonight? <@11>"
+    assert pick.embed.title == "🎲 We're playing Rust!"
+    assert reminder.embed.title == "⏰ Rust starts soon"
 
 
 async def test_posts_again_the_following_monday(client, channel):

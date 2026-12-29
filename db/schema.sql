@@ -51,8 +51,13 @@ CREATE TABLE IF NOT EXISTS game (
 -- One row per scheduled post that has gone out, so a restart never double-posts.
 CREATE TABLE IF NOT EXISTS game_night_post (
     game_date TEXT NOT NULL,
-    kind      TEXT NOT NULL CHECK (kind IN ('checkin', 'pick', 'reminder')),
+    kind      TEXT NOT NULL CHECK (kind IN ('checkin', 'nudge', 'pick', 'reminder')),
     PRIMARY KEY (game_date, kind)
+);
+
+-- Weeks that were called off.
+CREATE TABLE IF NOT EXISTS skipped_night (
+    game_date TEXT PRIMARY KEY
 );
 
 CREATE TABLE IF NOT EXISTS rsvp (

@@ -11,6 +11,12 @@ CREATE TABLE player (
     character_name TEXT NOT NULL, created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 INSERT INTO player (discord_user_id, character_name) VALUES ('9', 'Old Hero');
+CREATE TABLE game_night_post (
+    game_date TEXT NOT NULL,
+    kind      TEXT NOT NULL CHECK (kind IN ('checkin', 'pick', 'reminder')),
+    PRIMARY KEY (game_date, kind)
+);
+INSERT INTO game_night_post VALUES ('2027-01-04', 'checkin');
 """
 
 
@@ -33,8 +39,8 @@ async def test_startup_on_an_existing_database(db_path, monkeypatch):
     await bot.setup_hook()
     try:
         assert registered == {
-            "gamenight": {"channel", "add-member", "remove-member", "status", "checkin", "pick", "start-time"},
-            "game": {"set", "remove", "list"},
+            "gamenight": {"channel", "add-member", "remove-member", "status", "checkin", "pick", "start-time", "skip", "unskip"},
+            "game": {"set", "remove", "list", "history"},
         }
         assert set(buttons) == {RsvpButton, TimeRequestButton, TimeVoteButton}, "buttons would ignore clicks"
         assert bot.game_night_scheduler.is_running()
@@ -42,6 +48,9 @@ async def test_startup_on_an_existing_database(db_path, monkeypatch):
         assert bot.allowed_mentions.merge(PINGS).to_dict()["parse"] == ["users"], "check-ins wouldn't ping"
         players = await bot_module.database.get_all_players()
         assert [p["character_name"] for p in players] == ["Old Hero"]
+        await bot_module.database.apply_schema()  # a second start changes nothing
+        assert not await bot_module.database.claim_post("2027-01-04", "checkin"), "would post twice"
+        assert await bot_module.database.claim_post("2027-01-04", "nudge"), "nudges would never go out"
     finally:
         bot.game_night_scheduler.cancel()
         await bot.close()
