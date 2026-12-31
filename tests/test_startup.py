@@ -41,9 +41,11 @@ async def test_startup_on_an_existing_database(db_path, monkeypatch):
         assert registered == {
             "gamenight": {"channel", "add-member", "remove-member", "status", "checkin", "pick", "start-time", "skip", "unskip"},
             "game": {"set", "remove", "list", "history"},
+            "upcoming": {"add", "date", "remove", "list", "released"},
         }
         assert set(buttons) == {RsvpButton, TimeRequestButton, TimeVoteButton}, "buttons would ignore clicks"
         assert bot.game_night_scheduler.is_running()
+        assert bot.release_scheduler.is_running()
         assert bot.allowed_mentions.to_dict() == {"parse": []}, "replies would ping by default"
         assert bot.allowed_mentions.merge(PINGS).to_dict()["parse"] == ["users"], "check-ins wouldn't ping"
         players = await bot_module.database.get_all_players()
@@ -53,4 +55,5 @@ async def test_startup_on_an_existing_database(db_path, monkeypatch):
         assert await bot_module.database.claim_post("2027-01-04", "nudge"), "nudges would never go out"
     finally:
         bot.game_night_scheduler.cancel()
+        bot.release_scheduler.cancel()
         await bot.close()

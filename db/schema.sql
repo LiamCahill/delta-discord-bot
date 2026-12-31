@@ -90,3 +90,22 @@ CREATE TABLE IF NOT EXISTS time_vote (
     vote            TEXT NOT NULL CHECK (vote IN ('yes', 'no')),
     PRIMARY KEY (request_id, discord_user_id)
 );
+
+-- ---------------------------------------------------------------------------
+-- Most anticipated games
+-- ---------------------------------------------------------------------------
+
+-- Shared between everyone waiting for the same game, so a delay only has to be entered once.
+CREATE TABLE IF NOT EXISTS anticipated_game (
+    id             INTEGER PRIMARY KEY,
+    name           TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    release_date   TEXT,  -- exact day, or NULL if there isn't one yet
+    release_window TEXT,  -- shown while there's no exact day, e.g. 'Q3 2027'
+    released       INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS anticipated_by (
+    game_id         INTEGER NOT NULL REFERENCES anticipated_game(id),
+    discord_user_id TEXT NOT NULL,
+    PRIMARY KEY (game_id, discord_user_id)
+);

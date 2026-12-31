@@ -454,3 +454,104 @@ async def get_time_votes(request_id: int) -> dict[str, str]:
             (request_id,),
         )).fetchall()
         return {r["discord_user_id"]: r["vote"] for r in rows}
+
+
+# ---------------------------------------------------------------------------
+# Most anticipated games helpers
+# ---------------------------------------------------------------------------
+
+async def list_anticipated(released: bool = False) -> list[dict]:
+    """Every upcoming (or released) game with the people who listed it, soonest first."""
+    async with get_db() as db:
+        rows = await (await db.execute(
+            """
+            SELECT g.*, b.discord_user_id
+            FROM anticipated_game g JOIN anticipated_by b ON b.game_id = g.id
+            WHERE g.released = ?
+            ORDER BY g.release_date IS NULL, g.release_date, g.name, b.rowid
+            """,
+            (int(released),),
+        )).fetchall()
+    games: dict[int, dict] = {}
+    for row in rows:
+        game = games.setdefault(row["id"], {**dict(row), "wanted_by": []})
+        game["wanted_by"].append(row["discord_user_id"])
+    return list(games.values())
+
+
+async def get_anticipated(name: str) -> dict | None:
+    async with get_db() as db:
+        row = await (await db.execute(
+            "SELECT * FROM anticipated_game WHERE name = ?", (name,)
+        )).fetchone()
+        return dict(row) if row else None
+
+
+async def add_anticipated(
+    name: str, discord_user_id: str, release_date: str | None, release_window: str | None, limit: int
+) -> str:
+    """Put a game on someone's list: 'added', 'already' or 'full'. Released games don't count
+    towards the limit. If the game is already known, its release date is left alone."""
+    async with get_db() as db:
+        await db.execute("BEGIN IMMEDIATE")  # so two quick adds can't both take the last slot
+        rows = await (await db.execute(
+            """
+            SELECT g.name = ? COLLATE NOCASE AS same
+            FROM anticipated_game g JOIN anticipated_by b ON b.game_id = g.id
+            WHERE b.discord_user_id = ? AND NOT g.released
+            """,
+            (name, discord_user_id),
+        )).fetchall()
+        if any(r["same"] for r in rows):
+            return "already"
+        if len(rows) >= limit:
+            return "full"
+        await db.execute(
+            """
+            INSERT INTO anticipated_game (name, release_date, release_window) VALUES (?, ?, ?)
+            ON CONFLICT (name) DO NOTHING
+            """,
+            (name, release_date, release_window),
+        )
+        await db.execute(
+            """
+            INSERT INTO anticipated_by (game_id, discord_user_id)
+            SELECT id, ? FROM anticipated_game WHERE name = ?
+            """,
+            (discord_user_id, name),
+        )
+        await db.commit()
+        return "added"
+
+
+async def remove_anticipated(name: str, discord_user_id: str) -> bool:
+    """Take an upcoming game off someone's list, and forget it once nobody wants it."""
+    async with get_db() as db:
+        cursor = await db.execute(
+            """
+            DELETE FROM anticipated_by WHERE discord_user_id = ? AND game_id IN
+                (SELECT id FROM anticipated_game WHERE name = ? AND NOT released)
+            """,
+            (discord_user_id, name),
+        )
+        await db.execute(
+            "DELETE FROM anticipated_game WHERE id NOT IN (SELECT game_id FROM anticipated_by)"
+        )
+        await db.commit()
+        return cursor.rowcount > 0
+
+
+async def set_release(name: str, release_date: str | None, release_window: str | None) -> None:
+    """Change when a game comes out. A released game goes back to upcoming."""
+    await _write(
+        "UPDATE anticipated_game SET release_date = ?, release_window = ?, released = 0 WHERE name = ?",
+        (release_date, release_window, name),
+    )
+
+
+async def mark_released(game_id: int, released: bool = True) -> bool:
+    """False if it already had that status, so a release is announced only once."""
+    return await _write(
+        "UPDATE anticipated_game SET released = ? WHERE id = ? AND released != ?",
+        (int(released), game_id, int(released)),
+    ) > 0
